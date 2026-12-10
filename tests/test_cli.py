@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 
 import iptc_iris.cli as cli
-from iptc_iris.cli import _expand_paths, main
+from iptc_iris.cli import _expand_paths, _package_version, main
 from iptc_iris.geometry import RectangleBoundary
 from iptc_iris.models import NormalizedMetadata, ValidationResult
 from iptc_iris.region import ImageRegion, ImageRegionList
@@ -65,7 +65,7 @@ def test_cli_without_arguments_prints_available_commands(capsys):
 
     captured = capsys.readouterr()
     assert exit_code == 0
-    assert captured.out.startswith("iptc-iris 0.1.0\nusage:")
+    assert captured.out.startswith(f"iptc-iris {_package_version()}\nusage:")
     assert "commands:" in captured.out
     assert "validate" in captured.out
     assert "convert" in captured.out
@@ -79,7 +79,7 @@ def test_cli_version_uses_project_version(capsys):
 
     captured = capsys.readouterr()
     assert exit_code == 0
-    assert captured.out.strip() == "iptc-iris 0.1.0"
+    assert captured.out.strip() == f"iptc-iris {_package_version()}"
     assert captured.err == ""
 
 
