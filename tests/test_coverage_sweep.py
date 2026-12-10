@@ -127,12 +127,13 @@ def test_builder_models_config_and_cli_edges(tmp_path, capsys, monkeypatch):
 def test_io_and_normalizer_edges(tmp_path, monkeypatch):
     empty_image = tmp_path / "missing.jpg"
     empty_image.write_bytes(b"")
-    assert load_metadata_file(empty_image).source_format == "image"
+    with pytest.raises(ValueError, match="not a JPEG file"):
+        load_metadata_file(empty_image)
     xmp_path = tmp_path / "metadata.xmp"
     xmp_path.write_text("<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'/>", encoding="utf-8")
     assert load_metadata_file(xmp_path).as_dict() == {"imageRegion": []}
     image_path = tmp_path / "image.jpg"
-    image_path.write_bytes(b"not xmp")
+    image_path.write_bytes(bytes.fromhex("ffd8ffd9"))
     assert load_metadata_file(image_path).source_format == "image"
 
     assert parse_metadata_text("   ", source_format="empty").raw == "   "
@@ -160,25 +161,27 @@ def test_io_and_normalizer_edges(tmp_path, monkeypatch):
 
     def fake_run(command, **kwargs):
         calls.append((command, kwargs.get("input", "")))
-        # exiv2 -pX prints the raw XMP packet, which is empty for a file without XMP;
+        # exiv2 -eX- prints only an empty xpacket header for a file without XMP;
         # exiv2 -ps prints a summary including the image size.
-        if "-pX" in command:
-            return SimpleNamespace(returncode=0, stdout="")
+        if "-eX-" in command:
+            return SimpleNamespace(returncode=0, stdout='<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>\n', stderr="")
         if "-ps" in command:
-            return SimpleNamespace(returncode=0, stdout="File name       : file.jpg\nImage size      : 640 x 480\n")
+            return SimpleNamespace(returncode=0, stdout="File name       : file.png\nImage size      : 640 x 480\n")
         return SimpleNamespace(returncode=0, stdout='[{"ImageRegion": []}]')
 
     monkeypatch.setattr("iptc_iris.io.shutil.which", lambda tool: f"{tool}.exe")
     monkeypatch.setattr("iptc_iris.io.subprocess.run", fake_run)
+    tool_image = tmp_path / "file.png"
+    tool_image.write_bytes(b"\x89PNG")
     assert run_metadata_tool("file.jpg", "exiftool").as_dict() == {"imageRegion": []}
-    assert run_metadata_tool("file.jpg", "exiv2").as_dict() == {
+    assert run_metadata_tool(tool_image, "exiv2").as_dict() == {
         "imageRegion": [],
         "imageWidth": 640.0,
         "imageHeight": 480.0,
     }
     assert calls[0][0] == ["exiftool.exe", "-config", str(EXIFTOOL_CONFIG), "-@", "-"]
-    assert calls[0][1].splitlines()[:5] == ["-charset", "filename=utf8", "-j", "-G1", "-struct"]
-    assert calls[1][0][:2] == ["exiv2.exe", "-pX"]
+    assert calls[0][1].splitlines()[:7] == ["-charset", "filename=utf8", "-j", "-G1:4", "-a", "-struct", "-m"]
+    assert calls[1][0][:2] == ["exiv2.exe", "-eX-"]
     assert calls[2][0][:2] == ["exiv2.exe", "-ps"]
 
     normalized = NormalizedMetadata()

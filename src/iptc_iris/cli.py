@@ -23,6 +23,7 @@ from .render import (
     format_image_region_runs,
     format_validation_runs,
     print_human_runs,
+    print_region_report_runs,
     use_color,
     write_annotated_output,
 )
@@ -85,6 +86,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         dest="image_region",
         help="Print normalized imageRegion JSON to the console.",
+    )
+    output_group.add_argument(
+        "--brief",
+        action="store_true",
+        help="Print only the overall result and the issue list instead of one section per region.",
     )
     validate_parser.add_argument(
         "--color",
@@ -198,8 +204,10 @@ def main(argv: list[str] | None = None) -> int:
             _handle_image_region_output(args, runs)
         elif args.json:
             print(format_validation_runs(runs))
-        else:
+        elif args.brief:
             print_human_runs(runs, color=use_color(args.color))
+        else:
+            print_region_report_runs(runs, color=use_color(args.color))
         return 0 if all(run.result.valid for run in runs) else 1
 
     if args.command == "convert":

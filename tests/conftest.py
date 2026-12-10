@@ -6,8 +6,24 @@ import base64
 import html
 import subprocess
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import pytest
+
+
+def expand_exiv2_command_file(command) -> list[str]:
+    """Return an Exiv2 command line with its command file (`-m file`) inlined as `-M...` arguments.
+
+    The writer passes Exiv2 modify commands through a temporary command file,
+    which only exists while Exiv2 runs. Test fakes call this to inspect them.
+    """
+
+    command = [str(part) for part in command]
+    if "-m" not in command:
+        return command
+    index = command.index("-m")
+    lines = Path(command[index + 1]).read_text(encoding="utf-8").splitlines()
+    return [*command[:index], *(f"-M{line}" for line in lines), *command[index + 2 :]]
 
 
 @dataclass
@@ -42,7 +58,7 @@ def capture_tool_calls(monkeypatch):
     calls: list[ToolCall] = []
 
     def fake_run(command, **kwargs):
-        call = ToolCall(command=list(command))
+        call = ToolCall(command=expand_exiv2_command_file(command))
         if "-@" in command:
             call.arguments = kwargs["input"].splitlines()
         calls.append(call)

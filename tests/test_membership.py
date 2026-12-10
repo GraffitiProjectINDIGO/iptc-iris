@@ -114,6 +114,7 @@ def test_reads_xmp_property():
 @pytest.mark.parametrize("tool", ["exiftool", "exiv2"])
 def test_writers_emit_membership(capture_tool_calls, tmp_path, tool):
     # Missing targets are warnings, so they must not prevent writing.
+    (tmp_path / "image.jpg").write_bytes(b"")
     write_image_regions(
         tmp_path / "image.jpg", [region("member", "lead").as_dict()], tool=tool, executable=tool, standard=DRAFT_STANDARD
     )
@@ -121,7 +122,7 @@ def test_writers_emit_membership(capture_tool_calls, tmp_path, tool):
     if tool == "exiftool":
         assert "RMemberOf= lead" in (call.region_argument or "")
     else:
-        assert "-Mset Xmp.iptcExt.ImageRegion[1]/Iptc4xmpExt:rMemberOf XmpText lead" in call.command
+        assert '-Mset Xmp.iptcExt.ImageRegion[1]/Iptc4xmpExt:rMemberOf XmpText "lead"' in call.command
 
 
 @pytest.mark.parametrize("tool", ["exiftool", "exiv2"])

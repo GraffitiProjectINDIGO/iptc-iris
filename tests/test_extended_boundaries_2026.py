@@ -13,6 +13,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from conftest import expand_exiv2_command_file
 
 from iptc_iris import (
     DRAFT_STANDARD,
@@ -292,7 +293,7 @@ def _capture_run(monkeypatch) -> list:
     calls = []
 
     def fake_run(command, **kwargs):
-        calls.append(command)
+        calls.append(expand_exiv2_command_file(command))
         return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
     monkeypatch.setattr("iptc_iris.io.subprocess.run", fake_run)
@@ -315,12 +316,12 @@ def test_exiv2_writes_part_index_and_depth_order(monkeypatch, tmp_path: Path):
 
     command = calls[-1]
     details = "Xmp.iptcExt.ImageRegion[1]/Iptc4xmpExt:RegionBoundary/Iptc4xmpExt:rbMbPartDetails[1]"
-    assert f"-Mset {details}/Iptc4xmpExt:rbMbPdPartIndex XmpText 1" in command
-    assert f"-Mset {details}/Iptc4xmpExt:rbMbPdPartName XmpText right" in command
+    assert f'-Mset {details}/Iptc4xmpExt:rbMbPdPartIndex XmpText "1"' in command
+    assert f'-Mset {details}/Iptc4xmpExt:rbMbPdPartName XmpText "right"' in command
     assert "-Mdel Xmp.iptcExt.ImageRegionDepthOrder" in command
     assert '-Mset Xmp.iptcExt.ImageRegionDepthOrder XmpText type="Seq"' in command
-    assert "-Mset Xmp.iptcExt.ImageRegionDepthOrder[1] XmpText b" in command
-    assert "-Mset Xmp.iptcExt.ImageRegionDepthOrder[2] XmpText a" in command
+    assert '-Mset Xmp.iptcExt.ImageRegionDepthOrder[1] XmpText "b"' in command
+    assert '-Mset Xmp.iptcExt.ImageRegionDepthOrder[2] XmpText "a"' in command
 
 
 def test_exiv2_leaves_depth_order_untouched_when_absent(monkeypatch, tmp_path: Path):
@@ -480,8 +481,8 @@ def test_unicode_text_and_file_name_round_trip(minimal_jpeg: bytes, tmp_path: Pa
 
     written = metadata.as_dict()["imageRegion"]
     assert len(written) == 1
-    # Exiv2 trims trailing spaces from -M values when writing; everything else must survive exactly.
-    expected_text = UNICODE_TEXT.rstrip(" ") if tool == "exiv2" else UNICODE_TEXT
+    # Leading and trailing spaces, quotes, backslashes and line breaks must survive exactly.
+    expected_text = UNICODE_TEXT
     assert written[0]["name"] == {"x-default": expected_text, "de": "\u00fc"}
     assert written[0]["rCtype"] == [{"identifiers": ["https://example.org/\u00e4"], "name": {"x-default": expected_text}}]
 

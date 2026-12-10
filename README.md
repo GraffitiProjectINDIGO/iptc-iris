@@ -6,6 +6,13 @@ and reasoning for IPTC Image Region metadata.
 > IPTC-IRIS is an independent open-source project. It is not an official IPTC
 > product and has not been endorsed by IPTC. See [Relationship to IPTC](#relationship-to-iptc).
 
+> **Status:** Support for the published IPTC Photo Metadata Standard 2025.1 (the
+> default) is stable. Support for the extended Image Region features planned for
+> the next version of the standard (multi-geometries, polygons with holes, points
+> and lines, part details, memberships, depth order) is **experimental**. It must
+> be enabled with `standard="2026.1-draft"` and may change until that version is
+> published. See [Standard Profiles](#standard-profiles).
+
 [![pypi](https://img.shields.io/pypi/v/iptc-iris)](https://pypi.org/project/iptc-iris/)
 ![Python Version 3.11,3.12,3.13,3.14](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13%20%7C%203.14-blue?style=flat&logo=python&logoColor=white)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
@@ -36,14 +43,14 @@ Supported input forms:
 - Canonical IPTC JSON, for example `{"imageRegion": [...]}`
 - ExifTool-style JSON, including structured `ImageRegion` values
 - Exiv2-style flat keys such as `Xmp.iptcExt.ImageRegion[1]/RegionBoundary/rbShape`
-- XMP sidecar files or embedded XMP packets found inside image files
+- XMP sidecar files, and the embedded XMP of JPEG files (other image formats
+  through ExifTool or Exiv2)
 
 The validator targets Python 3.11, 3.12, 3.13, and 3.14 and has no runtime dependencies.
 
 ## What You Can Do
 
-- Normalize IPTC Image Region metadata from JSON, XMP sidecars, embedded XMP
-  packets, ExifTool JSON, and Exiv2-style flat tag output.
+- Normalize IPTC Image Region metadata from JSON, XMP sidecars, JPEG files, ExifTool JSON, and Exiv2-style flat tag output.
 - Validate Image Region structure, geometry fields, units, dimensions,
   duplicate identifiers, duplicate names, and Entity array shapes.
 - Create IPTC-conformant Image Regions directly with the Python API using typed
@@ -89,11 +96,17 @@ are skipped. Image files in `example_data/` are ignored by git.
 
 ## External Metadata Tools
 
-`iptc-iris` can parse `.xmp` sidecars directly and has a lightweight fallback
-that scans image files for an embedded XMP packet. This is not a full
-RAW/TIFF/HEIF/PNG metadata parser. For reliable metadata extraction from image
-container formats, install either ExifTool or Exiv2 and use the CLI or API
-wrappers.
+`iptc-iris` can parse `.xmp` sidecars directly and has a built-in reader for
+JPEG files. The JPEG reader joins standard and Extended XMP (used for large
+packets, for example big polygons) and also reads an XMP copy in the Photoshop
+segment. If Image Region data is stored more than once, it reads the same copy
+as ExifTool, reports a `DUPLICATE_XMP_PROPERTY` warning in
+`metadata.source_issues`, and keeps the other copies in
+`metadata.ignored_image_regions` and `metadata.ignored_depth_orders`.
+
+Other image formats (PNG, TIFF, WebP, HEIF, RAW, ...) need ExifTool or Exiv2;
+`load_metadata_file` raises a `ValueError` for them. Install either tool and use
+the CLI or API wrappers.
 
 Common install options:
 
@@ -130,7 +143,7 @@ uses, and every setting is a function argument:
 
 | Task | Function | Engine |
 | --- | --- | --- |
-| Read JSON, XMP sidecars, or embedded XMP | `load_metadata_file(path)` | built-in parser, no external tool |
+| Read JSON, XMP sidecars, or JPEG files | `load_metadata_file(path)` | built-in parser, no external tool |
 | Read an image through a metadata tool | `run_metadata_tool(path, tool)` | `tool="exiftool"` or `tool="exiv2"` |
 | Write Image Regions into an image | `write_image_regions(path, regions, tool=...)` | `tool="exiftool"` (default) or `tool="exiv2"` |
 
@@ -178,7 +191,14 @@ for image_path in Path("images").glob("*.jpg"):
 ### Writing Image Regions
 
 `write_image_regions()` writes Image Regions back into an image with ExifTool
-(default) or Exiv2:
+(default) or Exiv2.
+
+**Use ExifTool where you can.** For JPEG files, Exiv2 can only write as much
+XMP as fits into one 64 KB segment and cannot update Image Regions that are
+stored in the Extended XMP part of a file. `iptc-iris` then refuses the Exiv2
+write and leaves the file unchanged (see **Exiv2 notes** below).
+ExifTool has neither limit. Exiv2 is fine for small regions and for files
+whose Image Regions are not in Extended XMP.
 
 ```python
 from iptc_iris import MetadataToolWarning, load_metadata_file, write_image_regions
@@ -235,11 +255,25 @@ keeps non-ASCII text, emoji, line breaks, and non-ASCII file names intact on
 Windows, where command-line arguments are otherwise converted to the ANSI code
 page. Exiv2 handles UTF-8 arguments itself.
 
-**Exiv2 notes.** When reading with Exiv2, Image Regions are taken from the raw
-XMP packet (`exiv2 -pX`) and the image size from the summary (`exiv2 -ps`).
+**Exiv2 notes.** Exiv2 does not read the Extended XMP of JPEG files, where
+large metadata such as big polygons is stored. When reading a JPEG with Exiv2,
+Image Regions are therefore taken from the built-in JPEG reader, which joins
+standard and Extended XMP; other formats use the XMP packet parsed by Exiv2
+(`exiv2 -eX-`). The image size comes from the summary (`exiv2 -ps`).
 `exiv2 -pa` is not used for regions because it joins the items of XMP lists
-with commas. ExifTool and Exiv2 therefore return the same data. When writing,
-Exiv2 removes trailing spaces from text values; ExifTool keeps them.
+with commas. ExifTool and Exiv2 therefore return the same data.
+
+Exiv2 cannot write Extended XMP either. Writing a JPEG with Exiv2 fails with a
+`ValueError`, before or without changing the file, when
+
+- the file stores Image Regions or a depth order in its Extended XMP: Exiv2
+  would keep it, and the old data stored there would remain in effect for all
+  readers;
+- the new XMP would be larger than 64 KB, the size of one JPEG segment.
+
+Use ExifTool for such files. Exiv2 commands are passed through a temporary
+command file, so large polygons do not hit the Windows command-line length
+limit.
 
 ## CLI
 
@@ -247,6 +281,7 @@ Exiv2 removes trailing spaces from text values; ExifTool keeps them.
 iptc-iris validate metadata.json
 iptc-iris validate sidecar.xmp --json
 iptc-iris validate photo.jpg
+iptc-iris validate photo.jpg --brief
 iptc-iris validate "*.json"
 iptc-iris validate photo.jpg --image-region
 iptc-iris validate photo.jpg --image-region --annotate
@@ -268,6 +303,32 @@ expand them automatically. Human output is grouped by file. `--json` always
 includes a `path` field; with multiple files it returns a list of validation
 results. `--image-region` always includes `path` and `imageRegion`; with
 multiple files it returns a list of those objects.
+
+Without an output option, `validate` prints one section per Image Region: its
+`rId`, name, shape, and unit, the fields it contains, the number of vertices,
+points, lines, or polygons, and its own errors, warnings, and hints. Findings
+about the file or the region list as a whole, such as the depth order or a
+second copy of the region list in the file, follow at the end:
+
+```text
+photo.jpg:
+IPTC Image Region metadata is invalid.
+2 regions: 2 errors, 0 warnings, 0 hints.
+
+Region 1 of 2: rId 'r1', name 'Dog', rectangle (relative) - OK
+  Fields (3): rId, name, regionBoundary
+  Boundary fields (6): rbShape, rbUnit, rbX, rbY, rbW, rbH
+
+Region 2 of 2: rId 'r2', polygon (relative) - 2 errors, 0 warnings, 0 hints
+  Fields (2): rId, regionBoundary
+  Boundary fields (3): rbShape, rbUnit, rbVertices
+  Geometry: 3 vertices
+  ERROR   RELATIVE_OUT_OF_RANGE    regionBoundary.rbVertices[1].rbX: rbX must be within 0..1.
+  ERROR   RELATIVE_OUT_OF_RANGE    regionBoundary.rbVertices[1].rbX: Relative coordinates must be within 0..1.
+```
+
+`--brief` prints only the overall result and the list of findings, as earlier
+versions did.
 
 To print only the normalized Image Region array to the console, use
 `--image-region`. This output uses standard ANSI JSON syntax colors when color
@@ -297,8 +358,8 @@ this behavior.
 
 ### Choosing the Engine on the Command Line
 
-Without options, the CLI reads JSON and XMP files and the embedded XMP packet of
-images with its built-in parser. `--tool` reads through ExifTool or Exiv2 from
+Without options, the CLI reads JSON and XMP files and JPEG images with its
+built-in parser. Other image formats need a tool. `--tool` reads through ExifTool or Exiv2 from
 `PATH` instead:
 
 ```powershell
@@ -481,12 +542,11 @@ iptc-iris convert output\regions.fixed.json --to pixel --image-width 1000 --imag
 iptc-iris validate output\regions.pixel.json
 ```
 
-For image files, read through ExifTool or Exiv2 when the built-in embedded-XMP
-reader is not enough:
+For image formats other than JPEG, read through ExifTool or Exiv2:
 
 ```powershell
-iptc-iris validate photo.jpg --tool exiftool
-iptc-iris convert photo.jpg --to relative --tool exiftool --output output\photo.relative.json
+iptc-iris validate photo.tif --tool exiftool
+iptc-iris convert photo.tif --to relative --tool exiftool --output output\photo.relative.json
 ```
 
 For a folder, use wildcards and write one batch JSON file for the next step in

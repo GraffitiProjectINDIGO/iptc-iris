@@ -11,6 +11,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from conftest import expand_exiv2_command_file
 
 from iptc_iris import (
     DEFAULT_STANDARD,
@@ -232,7 +233,7 @@ def tool_runs(monkeypatch) -> list:
     calls: list = []
 
     def fake_run(command, **kwargs):
-        calls.append(command)
+        calls.append(expand_exiv2_command_file(command))
         return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
     monkeypatch.setattr("iptc_iris.io.subprocess.run", fake_run)

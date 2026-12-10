@@ -3,26 +3,35 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
 from .iptc_registry import DEFAULT_IPTC_REGISTRY, IptcPropertyRegistry, namespace_registration_for_path
-from .models import NormalizedMetadata
+from .jpeg import extended_xmp_has_image_regions, is_jpeg, read_jpeg_metadata
+from .models import NormalizedMetadata, ValidationIssue
 from .normalizer import normalize_metadata
 from .region import ImageRegionList
 from .spec import DEFAULT_STANDARD, Standard
-from .xmp import extract_xmp_packet, parse_xmp, xmp_image_region_data
+from .xmp import parse_xmp, xmp_image_region_data
+
+# Hide the console window of ExifTool/Exiv2 on Windows. Without this flag, every call from a GUI
+# application without a console (e.g. a PyInstaller windowed build) briefly opens a console window.
+_CREATIONFLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 ToolName = Literal["exiftool", "exiv2"]
 # Exiv2 exits with this code when a file has no Exif block, even if the requested output was printed.
 _EXIV2_NO_EXIF_EXIT_CODE = 253
+# ExifTool -G1:4 -a key of a further tag instance, e.g. `XMP-iptcExt:Copy1:ImageRegion`.
+_EXIFTOOL_COPY_KEY = re.compile(r"^(?P<group>[^:]+):Copy\d+:(?P<tag>[^:]+)$")
 _EXIV2_IMAGE_SIZE = re.compile(r"^Image size\s*:\s*(\d+)\s*x\s*(\d+)", re.MULTILINE)
 LANG_ALT_KEY_RE = re.compile(r"^([a-z]{2,3}(-[A-Za-z]{2,8})?|x-default)$")
 IPTC_EXT_NS = "http://iptc.org/std/Iptc4xmpExt/2008-02-29/"
@@ -70,11 +79,14 @@ def _guess_format(path: Path) -> str:
 def load_metadata_file(
     path: str | Path, *, input_format: str = "auto", standard: Standard = DEFAULT_STANDARD
 ) -> NormalizedMetadata:
-    """Load metadata from JSON, XMP/XML, or an image file with embedded XMP.
+    """Load metadata from JSON, XMP/XML, or a JPEG file with embedded XMP.
 
     This is the built-in loader path used when the CLI is not explicitly routed
     through exiftool or exiv2. It returns normalized metadata regardless of the
-    input file type so the validator can stay format-agnostic.
+    input file type so the validator can stay format-agnostic. JPEG files are
+    read with their Extended XMP; read problems and further copies of the
+    Image Regions are reported in `source_issues` and the `ignored_...` fields.
+    Other image formats need `run_metadata_tool`.
 
     Args:
         path: Metadata or image file path.
@@ -90,6 +102,7 @@ def load_metadata_file(
         OSError: If the file cannot be read.
         json.JSONDecodeError: If JSON input is invalid.
         xml.etree.ElementTree.ParseError: If XMP/XML input is invalid.
+        ValueError: If an image file is not a JPEG.
     """
 
     file_path = Path(path)
@@ -109,13 +122,17 @@ def load_metadata_file(
             parse_xmp(file_path.read_text(encoding="utf-8")), source_format="xmp", standard=standard
         )
 
-    # Fallback image support scans for an embedded XMP packet. If callers want a
-    # full metadata-tool parser, they can use --tool exiftool or --tool exiv2.
+    # The built-in image reader handles JPEG only. Other image formats store
+    # XMP in too many ways (compressed PNG chunks, TIFF tags, Photoshop
+    # resources, RAW containers) to read reliably without a metadata tool.
     data = file_path.read_bytes()
-    xmp_packet = extract_xmp_packet(data)
-    if xmp_packet is None:
-        return NormalizedMetadata(source_format="image", raw=None).with_standard(standard)
-    return normalize_metadata(parse_xmp(xmp_packet), source_format="embedded-xmp", standard=standard)
+    if not is_jpeg(data):
+        raise ValueError(
+            f"{file_path.name} is not a JPEG file. Reading Image Regions from other image formats needs "
+            "a metadata tool: use --tool exiftool or --tool exiv2 on the command line, or "
+            "run_metadata_tool() in Python."
+        )
+    return read_jpeg_metadata(data, standard=standard)
 
 
 def parse_metadata_text(
@@ -196,23 +213,64 @@ def run_metadata_tool(
     file_path = str(path)
     if tool == "exiftool":
         # -struct keeps structured XMP values nested, which is easier and more
-        # reliable to normalize than flattened tag strings.
-        completed = _run_exiftool(resolved_executable, ["-j", "-G1", "-struct", _exiftool_file_arg(path)])
-        return parse_metadata_text(completed.stdout, source_format="exiftool-json", standard=standard)
+        # reliable to normalize than flattened tag strings. -m lifts ExifTool's
+        # "minor error" limits; without it ExifTool reads only the first 1000
+        # items of a list, which silently truncates large polygons. -a with the
+        # family 4 group (-G1:4) also reports every further instance of a tag,
+        # such as a second warning or Image Region data found in a second XMP
+        # source, as a separate `Group:CopyN:Tag` key.
+        completed = _run_exiftool(resolved_executable, ["-j", "-G1:4", "-a", "-struct", "-m", _exiftool_file_arg(path)])
+        return _exiftool_read_result(completed.stdout, standard)
 
-    # exiv2 -pa joins the items of XMP arrays with ", ", which cannot be split
-    # reliably, and does not print the image size. Image Regions are therefore
-    # read from the raw XMP packet (-pX) and the image size from the summary (-ps).
-    packet = _run_exiv2(resolved_executable, ["-pX", file_path])
-    data = xmp_image_region_data(packet) if packet.strip() else {}
+    return _exiv2_read_result(resolved_executable, file_path, standard)
+
+
+def _exiv2_read_result(executable: str, file_path: str, standard: Standard) -> NormalizedMetadata:
+    """Read Image Regions with Exiv2, using the built-in reader for JPEG XMP.
+
+    Exiv2 does not read the Extended XMP of a JPEG: -eX- returns only the
+    standard XMP, and -pX returns only the Extended XMP when there is one. Large
+    Image Regions, which writers move to the Extended XMP, would be lost either
+    way. For JPEG files the XMP is therefore read by the built-in JPEG reader,
+    which joins both parts, and Exiv2 only provides the image size.
+
+    Other formats are read with -eX-, the XMP packet as parsed by Exiv2. -pa is
+    not used: it joins the items of XMP arrays with ", ", which cannot be split
+    reliably, and does not print the image size. The image size comes from the
+    summary (-ps).
+    """
+
+    with open(file_path, "rb") as handle:
+        jpeg = is_jpeg(handle.read(3))
+    jpeg_metadata: NormalizedMetadata | None = None
+    data: dict[str, Any] = {}
+    issues: list[ValidationIssue] = []
+    if jpeg:
+        jpeg_metadata = read_jpeg_metadata(Path(file_path).read_bytes(), standard=standard)
+    else:
+        completed = _run_exiv2_process(executable, ["-eX-", file_path])
+        packet = completed.stdout
+        # Without XMP, Exiv2 still prints an empty xpacket header.
+        data = xmp_image_region_data(packet) if "<x:xmpmeta" in packet or "<rdf:RDF" in packet else {}
+        issues = [_tool_message_issue("Exiv2", line) for line in completed.stderr.splitlines() if line.strip()]
+
     # The summary still lists the image size when the file has no Exif block, but
     # Exiv2 then exits with code 253 ("No Exif data found in the file").
-    summary = _run_exiv2(resolved_executable, ["-ps", file_path], allowed_exit_codes=(0, _EXIV2_NO_EXIF_EXIT_CODE))
+    summary = _run_exiv2(executable, ["-ps", file_path], allowed_exit_codes=(0, _EXIV2_NO_EXIF_EXIT_CODE))
     size = _EXIV2_IMAGE_SIZE.search(summary)
     if size is not None and int(size.group(1)) > 0 and int(size.group(2)) > 0:
-        data["imageWidth"] = int(size.group(1))
-        data["imageHeight"] = int(size.group(2))
-    return normalize_metadata(data, source_format="exiv2", standard=standard)
+        data["imageWidth"] = float(size.group(1))
+        data["imageHeight"] = float(size.group(2))
+
+    if jpeg_metadata is not None:
+        return dataclasses.replace(
+            jpeg_metadata,
+            source_format="exiv2",
+            image_width=data.get("imageWidth", jpeg_metadata.image_width),
+            image_height=data.get("imageHeight", jpeg_metadata.image_height),
+        )
+    metadata = normalize_metadata(data, source_format="exiv2", standard=standard)
+    return dataclasses.replace(metadata, source_issues=tuple(issues)) if issues else metadata
 
 
 def _depth_order_to_write(
@@ -239,7 +297,7 @@ def _depth_order_to_write(
         return metadata.image_regions.depth_order
     try:
         existing = run_metadata_tool(path, tool, executable=executable).image_regions.depth_order
-    except (subprocess.CalledProcessError, ValueError, ET.ParseError):
+    except (OSError, subprocess.CalledProcessError, ValueError, ET.ParseError):
         # The file's metadata cannot be read; the write itself reports real problems.
         return None
     if not isinstance(existing, list):
@@ -259,6 +317,19 @@ def _run_exiv2(executable: str, arguments: list[str], *, allowed_exit_codes: tup
             `allowed_exit_codes`.
     """
 
+    return _run_exiv2_process(executable, arguments, allowed_exit_codes=allowed_exit_codes).stdout
+
+
+def _run_exiv2_process(
+    executable: str, arguments: list[str], *, allowed_exit_codes: tuple[int, ...] = (0,)
+) -> subprocess.CompletedProcess[str]:
+    """Run Exiv2 and return the completed process with UTF-8 decoded output.
+
+    Raises:
+        subprocess.CalledProcessError: If Exiv2 exits with a code outside
+            `allowed_exit_codes`.
+    """
+
     command = [executable, *arguments]
     completed = subprocess.run(
         command,
@@ -268,10 +339,11 @@ def _run_exiv2(executable: str, arguments: list[str], *, allowed_exit_codes: tup
         text=True,
         encoding="utf-8",
         errors="replace",
+        creationflags=_CREATIONFLAGS,
     )
     if completed.returncode not in allowed_exit_codes:
         raise subprocess.CalledProcessError(completed.returncode, command, completed.stdout, completed.stderr)
-    return completed.stdout
+    return completed
 
 
 def write_image_regions(
@@ -390,11 +462,12 @@ def _write_image_regions_exiv2(
             raise ValueError(f"{first.path}: {first.message}")
 
     file_path = Path(path)
+    _raise_if_exiv2_cannot_update(file_path)
+    image_regions = _image_regions_for_exiftool(regions, metadata)
+    _raise_if_unregistered_region_extras(image_regions, registry)
     if keep_original:
         shutil.copy2(file_path, Path(str(file_path) + "_original"))
 
-    image_regions = _image_regions_for_exiftool(regions, metadata)
-    _raise_if_unregistered_region_extras(image_regions, registry)
     commands = _exiv2_namespace_commands(image_regions, registry)
     commands.append("-Mdel Xmp.iptcExt.ImageRegion")
     if image_regions:
@@ -405,16 +478,79 @@ def _write_image_regions_exiv2(
         commands, _depth_order_to_write(file_path, "exiv2", resolved_executable, metadata, image_regions)
     )
 
-    command = [resolved_executable, *commands, str(file_path)]
-    return subprocess.run(
-        command,
-        input="",
-        capture_output=True,
-        check=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+    return _run_exiv2_commands(resolved_executable, commands, file_path)
+
+
+def _raise_if_exiv2_cannot_update(file_path: Path) -> None:
+    """Refuse a JPEG that stores Image Region data in its Extended XMP.
+
+    Exiv2 rewrites only the standard XMP and keeps the Extended XMP, which
+    other readers still join in. Image Regions or a depth order stored there
+    would then replace the newly written ones when the file is read again.
+    Extended XMP with other metadata only is no problem.
+
+    Raises:
+        ValueError: If the file is such a JPEG.
+    """
+
+    with file_path.open("rb") as handle:
+        if not is_jpeg(handle.read(3)):
+            return
+    if extended_xmp_has_image_regions(file_path.read_bytes()):
+        raise ValueError(
+            f"{file_path.name} stores Image Region data in its Extended XMP, which Exiv2 cannot update; "
+            "the old Image Regions would remain in effect. Use ExifTool to write this file."
+        )
+
+
+def _run_exiv2_commands(executable: str, commands: list[str], file_path: Path) -> subprocess.CompletedProcess[str]:
+    """Apply Exiv2 modify commands (`-Mset ...`) to a file through a command file.
+
+    Passed as command-line arguments, the commands of a large polygon exceed
+    the Windows command-line limit of 32767 characters (WinError 206).
+
+    Raises:
+        ValueError: If the XMP is too large for one JPEG segment; the file is
+            unchanged.
+        subprocess.CalledProcessError: If Exiv2 fails otherwise.
+    """
+
+    with tempfile.TemporaryDirectory(prefix="iptc-iris-") as directory:
+        command_file = Path(directory) / "exiv2-commands.txt"
+        lines = "".join(f"{command.removeprefix('-M')}\n" for command in commands)
+        command_file.write_text(lines, encoding="utf-8", newline="\n")
+        command = [executable, "-m", str(command_file), str(file_path)]
+        completed = subprocess.run(
+            command,
+            input="",
+            capture_output=True,
+            check=False,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=_CREATIONFLAGS,
+        )
+    if completed.returncode != 0:
+        if "larger than 65535 bytes" in completed.stderr:
+            raise ValueError(
+                f"The XMP metadata of {file_path.name} would be larger than 64 KB, the most Exiv2 can write into "
+                "a JPEG. The file was not changed. Use ExifTool, which stores large XMP as Extended XMP."
+            )
+        raise subprocess.CalledProcessError(completed.returncode, command, completed.stdout, completed.stderr)
+    return completed
+
+
+def _exiv2_quote(text: str) -> str:
+    """Return a value for an Exiv2 modify command that Exiv2 reads back unchanged.
+
+    Exiv2 removes one pair of surrounding double quotes and then decodes
+    backslash escapes such as `\\n`. Quoting keeps leading and trailing
+    spaces and quotes; escaping keeps backslashes and line breaks. A raw line
+    break would end the command in a command file (and crashes Exiv2 0.28).
+    """
+
+    escaped = text.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
+    return f'"{escaped}"'
 
 
 def _run_exiftool(executable: str, arguments: list[str]) -> subprocess.CompletedProcess[str]:
@@ -445,6 +581,7 @@ def _run_exiftool(executable: str, arguments: list[str]) -> subprocess.Completed
         text=True,
         encoding="utf-8",
         errors="replace",
+        creationflags=_CREATIONFLAGS,
         env={**os.environ, "PERL_BADLANG": "0"},
     )
 
@@ -482,6 +619,146 @@ def _exiftool_file_arg(path: str | Path) -> str:
     """Return an absolute image path; argument-file lines starting with '#' are comments."""
 
     return os.fspath(Path(path).absolute())
+
+
+def _exiftool_read_result(stdout: str, standard: Standard) -> NormalizedMetadata:
+    """Normalize ExifTool `-j -G1:4 -a -struct` output and collect read problems.
+
+    Keys of further tag instances (`Group:CopyN:Tag`) are set aside before
+    normalization, so the metadata is the same as from a plain `-G1` read.
+    They are used to report read problems as `source_issues`; further copies
+    of the Image Region list and depth order are also kept as
+    `ignored_image_regions` and `ignored_depth_orders`.
+
+    Raises:
+        json.JSONDecodeError: If ExifTool printed invalid JSON.
+    """
+
+    documents = json.loads(stdout) if stdout.strip() else []
+    if not isinstance(documents, list) or not documents or not isinstance(documents[0], Mapping):
+        return parse_metadata_text(stdout, source_format="exiftool-json", standard=standard)
+    tags: dict[str, Any] = {}
+    copies: dict[str, list[Any]] = {}
+    for key, value in documents[0].items():
+        match = _EXIFTOOL_COPY_KEY.match(key)
+        if match:
+            copies.setdefault(f"{match['group']}:{match['tag']}", []).append(value)
+        else:
+            tags[key] = value
+    metadata = normalize_metadata([tags], source_format="json", standard=standard)
+    issues = _exiftool_read_issues(tags, copies)
+    ignored_regions = tuple(
+        normalize_metadata([{"XMP-iptcExt:ImageRegion": value}], source_format="json", standard=standard).image_regions
+        for value in copies.get("XMP-iptcExt:ImageRegion", [])
+    )
+    ignored_depth_orders = tuple(
+        list(value) if isinstance(value, list) else [value]
+        for value in copies.get("XMP-iptcExt:ImageRegionDepthOrder", [])
+    )
+    if not (issues or ignored_regions or ignored_depth_orders):
+        return metadata
+    return dataclasses.replace(
+        metadata,
+        source_issues=issues,
+        ignored_image_regions=ignored_regions,
+        ignored_depth_orders=ignored_depth_orders,
+    )
+
+
+def _exiftool_read_issues(tags: Mapping[str, Any], copies: Mapping[str, list[Any]]) -> tuple[ValidationIssue, ...]:
+    """Return the problems of an ExifTool read as validation issues.
+
+    Three signals are reported:
+
+    - Image Region or depth order data found in more than one XMP source, e.g.
+      the standard and the Extended XMP of a JPEG, two XMP chunks of a PNG, or
+      the XMP tag and the Photoshop resources of a TIFF. ExifTool returns one
+      copy and the others as `CopyN` keys. Other tools may show another copy.
+    - Flat `XMP-iptcExt:ImageRegion...` keys. With -struct, ExifTool prints
+      such keys only for values it could not place in the Image Region
+      structure, e.g. a second ImageRegion property in the same packet.
+    - ExifTool warnings (`Warning` tags; not printed on stderr when reading),
+      see `_tool_message_issue`. -m suppresses minor warnings.
+    """
+
+    issues: list[ValidationIssue] = []
+    for tag, path, label in (
+        ("XMP-iptcExt:ImageRegion", "imageRegion", "Image Region"),
+        ("XMP-iptcExt:ImageRegionDepthOrder", "imageRegionDepthOrder", "Image Region Depth Order"),
+    ):
+        if tag in copies:
+            ignored = "; ".join(_describe_ignored_copy(value) for value in copies[tag])
+            issues.append(
+                ValidationIssue(
+                    "warning",
+                    "DUPLICATE_XMP_PROPERTY",
+                    path,
+                    f"{label} data is stored more than once in the file (in different XMP sources). "
+                    f"Only one copy was read; ignored: {ignored}. Other tools may show another copy.",
+                )
+            )
+
+    unplaced = sorted(
+        {
+            key
+            for key in (*tags, *copies)
+            if key.startswith("XMP-iptcExt:ImageRegion")
+            and key not in {"XMP-iptcExt:ImageRegion", "XMP-iptcExt:ImageRegionDepthOrder"}
+        }
+    )
+    if unplaced:
+        issues.append(
+            ValidationIssue(
+                "warning",
+                "IMAGE_REGION_NOT_FULLY_READ",
+                "imageRegion",
+                "Some Image Region values could not be read as part of a region, "
+                f"which usually means the XMP is malformed: {', '.join(unplaced)}.",
+            )
+        )
+
+    warnings = [*_as_list(tags.get("ExifTool:Warning")), *copies.get("ExifTool:Warning", [])]
+    issues.extend(_tool_message_issue("ExifTool", str(message)) for message in warnings)
+    return tuple(issues)
+
+
+def _tool_message_issue(tool: str, text: str) -> ValidationIssue:
+    """Return a metadata-tool warning or error message as a validation issue.
+
+    Messages that mention Image Region data or XMP, where Image Regions are
+    stored, become warnings; other messages concern unrelated metadata and
+    become infos.
+    """
+
+    text = text.strip()
+    lowered = text.lower()
+    if "imageregiondepthorder" in lowered:
+        severity, path = "warning", "imageRegionDepthOrder"
+    elif "imageregion" in lowered or "xmp" in lowered:
+        severity, path = "warning", "imageRegion"
+    else:
+        severity, path = "info", ""
+    return ValidationIssue(severity, "METADATA_TOOL_WARNING", path, f"{tool}: {text}")
+
+
+def _describe_ignored_copy(value: Any) -> str:
+    """Describe an ignored Image Region or depth order copy by its region identifiers."""
+
+    items = _as_list(value)
+    ids = [
+        str(item.get("RId")) if isinstance(item, Mapping) and item.get("RId") is not None else str(item) for item in items
+    ]
+    if isinstance(value, list) and all(isinstance(item, Mapping) for item in items):
+        return f"{len(items)} region(s) [{', '.join(ids)}]"
+    return f"[{', '.join(ids)}]"
+
+
+def _as_list(value: Any) -> list[Any]:
+    """Return a list value unchanged, wrap a single value, and map None to an empty list."""
+
+    if value is None:
+        return []
+    return value if isinstance(value, list) else [value]
 
 
 def _exiftool_problem_messages(stderr: str) -> list[str]:
@@ -785,7 +1062,8 @@ def _append_exiv2_lang_alt(commands: list[str], path: str, value: Any) -> None:
     else:
         items = [("x-default", value)] if value not in (None, "") else []
     for language, text in items:
-        commands.append(f'-Mset {path} LangAlt lang="{language}" {text}')
+        lang_text = f'lang="{language}" {text}'
+        commands.append(f"-Mset {path} LangAlt {_exiv2_quote(lang_text)}")
 
 
 def _append_exiv2_bag_scalars(commands: list[str], path: str, values: list[Any]) -> None:
@@ -817,7 +1095,7 @@ def _append_exiv2_scalar(commands: list[str], path: str, value: Any, *, value_ty
 
     if value is None or value == "":
         return
-    commands.append(f"-Mset {path} {value_type} {value}")
+    commands.append(f"-Mset {path} {value_type} {_exiv2_quote(str(value))}")
 
 
 def _exiv2_child_path(parent: str, key: str, registry: IptcPropertyRegistry) -> str:

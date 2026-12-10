@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -131,6 +132,216 @@ def print_human_runs(runs: list[ValidationRun], *, color: bool) -> None:
             print()
         print(f"{run.path}:")
         _print_human_result(run.result, color=color)
+
+
+def print_region_report_runs(runs: list[ValidationRun], *, color: bool) -> None:
+    """Print a validation report with one section per Image Region.
+
+    Each region shows its shape, the fields it contains, and its own errors,
+    warnings, and hints. Findings that belong to the file or the region list as
+    a whole follow at the end.
+
+    Args:
+        runs: Validation runs to print.
+        color: Whether to include ANSI color codes.
+    """
+
+    for index, run in enumerate(runs):
+        if index:
+            print()
+        print(f"{run.path}:")
+        for line in _region_report_lines(run, color=color):
+            print(line)
+
+
+_ReportIssue = tuple[str, str, str, str]  # severity, code, path, message
+_REGION_FIELD_ORDER = ("rId", "name", "rCtype", "rRole", "rMemberOf", "regionBoundary")
+
+
+def _region_report_lines(run: ValidationRun, *, color: bool) -> list[str]:
+    """Return the per-region report lines for one validation run."""
+
+    result = run.result
+    regions = list(run.metadata.image_regions)
+    count = len(regions)
+
+    per_region: dict[int, list[_ReportIssue]] = {index: [] for index in range(count)}
+    general: list[_ReportIssue] = []
+    counted: list[_ReportIssue] = []  # each finding once, for the summary line
+    covered_paths: set[str] = set()
+    for overview in result.overview_issues:
+        covered_paths.update(overview.paths)
+        counted.append((overview.severity, overview.code, "", overview.message))
+        if overview.indexes and all(index in per_region for index in overview.indexes):
+            for index in overview.indexes:
+                per_region[index].append((overview.severity, overview.code, "", overview.message))
+        else:
+            general.append((overview.severity, overview.code, ", ".join(overview.paths), overview.message))
+    for issue in result.issues:
+        if issue.path in covered_paths:
+            continue
+        counted.append((issue.severity, issue.code, issue.path, issue.message))
+        index, sub_path = _split_region_path(issue.path)
+        if index is not None and index in per_region:
+            per_region[index].append((issue.severity, issue.code, sub_path, issue.message))
+        else:
+            general.append((issue.severity, issue.code, issue.path, issue.message))
+
+    region_word = "region" if count == 1 else "regions"
+    status = "valid" if result.valid else "invalid"
+    lines = [f"IPTC Image Region metadata is {status}.", f"{count} {region_word}: {_count_text(counted)}."]
+    if not result.valid:
+        fixable_note = _fixable_note(result)
+        if fixable_note is not None:
+            lines.append(fixable_note)
+
+    for index, region in enumerate(regions):
+        issues = per_region[index]
+        lines.append("")
+        lines.append(f"Region {index + 1} of {count}: {_region_title(region)} - {_region_status(issues, color)}")
+        lines.extend(f"  {line}" for line in _region_detail_lines(region))
+        lines.extend(f"  {_issue_line(issue, color)}" for issue in _sorted_issues(issues))
+
+    ignored = len(run.metadata.ignored_image_regions)
+    if general or ignored:
+        lines.append("")
+        lines.append("File and region list:")
+        if ignored:
+            copy_word = "copy" if ignored == 1 else "copies"
+            lines.append(f"  {ignored} further Image Region {copy_word} in the file not used (see warnings).")
+        lines.extend(f"  {_issue_line(issue, color)}" for issue in _sorted_issues(general))
+    return lines
+
+
+def _split_region_path(path: str) -> tuple[int | None, str]:
+    """Split `imageRegion[3].regionBoundary.rbX` into (3, `regionBoundary.rbX`)."""
+
+    prefix = "imageRegion["
+    if not path.startswith(prefix):
+        return None, path
+    end = path.find("]", len(prefix))
+    if end < 0 or not path[len(prefix) : end].isdigit():
+        return None, path
+    return int(path[len(prefix) : end]), path[end + 1 :].lstrip(".")
+
+
+def _region_title(region: ImageRegion) -> str:
+    """Return a short identifying title: rId, name, shape, and unit."""
+
+    data = region.as_diagnostic_dict()
+    parts = []
+    if "rId" in data:
+        parts.append(f"rId {data['rId']!r}")
+    name = _display_name(data.get("name"))
+    if name is not None:
+        parts.append(f"name {name!r}")
+    boundary = data.get("regionBoundary")
+    if isinstance(boundary, Mapping):
+        shape = boundary.get("rbShape", "no rbShape")
+        unit = boundary.get("rbUnit")
+        parts.append(f"{shape} ({unit})" if unit is not None else str(shape))
+    else:
+        parts.append("no regionBoundary")
+    return ", ".join(parts)
+
+
+def _display_name(name: Any) -> str | None:
+    """Return the x-default or first text of a plain or language-alternative name."""
+
+    if isinstance(name, str):
+        return name
+    if isinstance(name, Mapping):
+        if isinstance(name.get("value"), str):
+            return name["value"]
+        default = name.get("x-default")
+        if isinstance(default, str):
+            return default
+        return next((value for value in name.values() if isinstance(value, str)), None)
+    if isinstance(name, list):
+        texts = [item for item in name if isinstance(item, Mapping) and isinstance(item.get("value"), str)]
+        for item in texts:
+            if item.get("lang") == "x-default":
+                return item["value"]
+        return texts[0]["value"] if texts else None
+    return None
+
+
+def _region_detail_lines(region: ImageRegion) -> list[str]:
+    """Return the field and geometry lines of one region."""
+
+    data = region.as_diagnostic_dict()
+    fields = [key for key in _REGION_FIELD_ORDER if key in data]
+    other_fields = [key for key in data if key not in _REGION_FIELD_ORDER]
+    lines = [f"Fields ({len(fields)}): {', '.join(fields) or '-'}"]
+    if other_fields:
+        lines.append(f"Other fields ({len(other_fields)}): {', '.join(other_fields)}")
+    boundary = data.get("regionBoundary")
+    if isinstance(boundary, Mapping):
+        lines.append(f"Boundary fields ({len(boundary)}): {', '.join(boundary)}")
+        size = _geometry_size(boundary)
+        if size is not None:
+            lines.append(f"Geometry: {size}")
+    for key in ("rCtype", "rRole"):
+        value = data.get(key)
+        if isinstance(value, list):
+            entity_word = "entity" if len(value) == 1 else "entities"
+            lines.append(f"{key}: {len(value)} {entity_word}")
+    return lines
+
+
+def _geometry_size(boundary: Mapping[str, Any]) -> str | None:
+    """Return the number of vertices, points, lines, or polygons of a boundary."""
+
+    vertices = boundary.get("rbVertices")
+    if isinstance(vertices, list):
+        return f"{len(vertices)} vertices"
+    coordinates = boundary.get("rbCoordinates")
+    if isinstance(coordinates, str):
+        try:
+            coordinates = json.loads(coordinates)
+        except ValueError:
+            return None
+    nouns = {"multipoint": "points", "linestring": "points", "multilinestring": "lines", "multipolygon": "polygons"}
+    shape = boundary.get("rbShape")
+    if isinstance(coordinates, list) and shape in nouns:
+        return f"{len(coordinates)} {nouns[shape]}"
+    return None
+
+
+def _region_status(issues: list[_ReportIssue], color: bool) -> str:
+    """Return `OK` or the issue counts of one region."""
+
+    if not issues:
+        return "OK"
+    worst = max(issues, key=lambda issue: SEVERITY_RANK.get(issue[0], 0))[0]
+    return _color_field(_count_text(issues), worst, enabled=color)
+
+
+def _count_text(issues: list[_ReportIssue]) -> str:
+    """Return text like `2 errors, 1 warning, 0 hints`."""
+
+    def plural(number: int, word: str) -> str:
+        return f"{number} {word}" if number == 1 else f"{number} {word}s"
+
+    errors = sum(issue[0] == "error" for issue in issues)
+    warnings = sum(issue[0] == "warning" for issue in issues)
+    hints = sum(issue[0] == "info" for issue in issues)
+    return f"{plural(errors, 'error')}, {plural(warnings, 'warning')}, {plural(hints, 'hint')}"
+
+
+def _sorted_issues(issues: list[_ReportIssue]) -> list[_ReportIssue]:
+    """Return issues ordered errors first, keeping the original order otherwise."""
+
+    return sorted(issues, key=lambda issue: -SEVERITY_RANK.get(issue[0], 0))
+
+
+def _issue_line(issue: _ReportIssue, color: bool) -> str:
+    """Return one aligned issue line."""
+
+    severity, code, path, message = issue
+    label = _color_field(f"{severity.upper():7}", severity, enabled=color)
+    location = f"{path}: " if path else ""
+    return f"{label} {code:24} {location}{message}"
 
 
 def format_validation_runs(runs: list[ValidationRun]) -> str:

@@ -28,6 +28,14 @@ class NormalizedMetadata:
         image_height: Optional source image height.
         source_format: Label describing the input source.
         raw: Original unnormalized input.
+        source_issues: Problems reported while reading the source, such as
+            metadata-tool warnings. They are part of every validation result.
+        ignored_image_regions: Further copies of the Image Region list found
+            in the file but not read into `image_regions`, e.g. when the
+            property is stored in both the standard and the Extended XMP of a
+            JPEG. Each copy is a complete region list without depth order.
+        ignored_depth_orders: Further copies of the Image Region Depth Order
+            found in the file but not read into `image_regions`.
     """
 
     image_regions: ImageRegionList = field(default_factory=lambda: _empty_image_region_list())
@@ -35,6 +43,9 @@ class NormalizedMetadata:
     image_height: float | None = None
     source_format: str = "unknown"
     raw: Any = None
+    source_issues: tuple[ValidationIssue, ...] = ()
+    ignored_image_regions: tuple[ImageRegionList, ...] = ()
+    ignored_depth_orders: tuple[Any, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         """Return the public JSON-style form used by callers and tests.
@@ -91,6 +102,9 @@ class NormalizedMetadata:
             image_height=self.image_height,
             source_format=self.source_format,
             raw=self.raw,
+            source_issues=self.source_issues,
+            ignored_image_regions=tuple(item.with_standard(standard) for item in self.ignored_image_regions),
+            ignored_depth_orders=self.ignored_depth_orders,
         )
 
     def validate(self, *, ignore_dimensions: bool = False, standard: Standard | None = None) -> list[ValidationIssue]:
@@ -109,15 +123,11 @@ class NormalizedMetadata:
         """
 
         if not self.image_regions and self.image_regions.depth_order is None:
-            return [
-                ValidationIssue(
-                    "warning",
-                    "NO_IMAGE_REGION",
-                    "imageRegion",
-                    "No IPTC Image Region entries found.",
-                )
-            ]
-        return self.image_regions.validate(ignore_dimensions=ignore_dimensions, standard=standard)
+            return [*self.source_issues, _no_image_region_issue()]
+        return [
+            *self.source_issues,
+            *self.image_regions.validate(ignore_dimensions=ignore_dimensions, standard=standard),
+        ]
 
     def validation_result(self, *, ignore_dimensions: bool = False, standard: Standard | None = None) -> ValidationResult:
         """Return validation issues wrapped in a result convenience object.
@@ -135,45 +145,38 @@ class NormalizedMetadata:
         """
 
         if not self.image_regions and self.image_regions.depth_order is None:
-            return ValidationResult(
-                issues=[
-                    ValidationIssue(
-                        "warning",
-                        "NO_IMAGE_REGION",
-                        "imageRegion",
-                        "No IPTC Image Region entries found.",
-                    )
-                ]
-            )
-        return self.image_regions.validation_result(ignore_dimensions=ignore_dimensions, standard=standard)
+            return ValidationResult(issues=[*self.source_issues, _no_image_region_issue()])
+        result = self.image_regions.validation_result(ignore_dimensions=ignore_dimensions, standard=standard)
+        if not self.source_issues:
+            return result
+        return ValidationResult(
+            issues=[*self.source_issues, *result.issues], overview_issues=list(result.overview_issues)
+        )
 
     @property
     def errors(self) -> list[ValidationIssue]:
         """Return validation errors for this normalized metadata document."""
 
+        source_errors = [issue for issue in self.source_issues if issue.severity == "error"]
         if not self.image_regions and self.image_regions.depth_order is None:
-            return []
-        return self.image_regions.errors
+            return source_errors
+        return [*source_errors, *self.image_regions.errors]
 
     @property
     def warnings(self) -> list[ValidationIssue]:
         """Return validation warnings for this normalized metadata document."""
 
+        source_warnings = [issue for issue in self.source_issues if issue.severity == "warning"]
         if not self.image_regions and self.image_regions.depth_order is None:
-            return [
-                ValidationIssue(
-                    "warning",
-                    "NO_IMAGE_REGION",
-                    "imageRegion",
-                    "No IPTC Image Region entries found.",
-                )
-            ]
-        return self.image_regions.warnings
+            return [*source_warnings, _no_image_region_issue()]
+        return [*source_warnings, *self.image_regions.warnings]
 
     @property
     def valid(self) -> bool:
         """Return whether this normalized metadata document has no validation errors."""
 
+        if any(issue.severity == "error" for issue in self.source_issues):
+            return False
         if not self.image_regions and self.image_regions.depth_order is None:
             return True
         return self.image_regions.valid
@@ -355,6 +358,12 @@ class ValidationRun:
     path: Path
     metadata: NormalizedMetadata
     result: ValidationResult
+
+
+def _no_image_region_issue() -> ValidationIssue:
+    """Return the warning for metadata without any Image Region data."""
+
+    return ValidationIssue("warning", "NO_IMAGE_REGION", "imageRegion", "No IPTC Image Region entries found.")
 
 
 def _empty_image_region_list():

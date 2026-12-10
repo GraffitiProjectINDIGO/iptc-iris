@@ -1239,3 +1239,140 @@ def test_public_validation_renderer_accepts_metadata_without_validation_run():
     output = format_validation(metadata)
 
     assert json.loads(output)["issues"][0]["code"] == "MISSING_BOUNDARY_FIELD"
+
+
+def _write_report_fixture(tmp_path):
+    metadata_path = tmp_path / "metadata.json"
+    rectangle = {"rbShape": "rectangle", "rbUnit": "relative", "rbX": 0.1, "rbY": 0.1, "rbW": 0.2, "rbH": 0.2}
+    metadata_path.write_text(
+        json.dumps(
+            {
+                "imageRegion": [
+                    {"rId": "a", "name": {"en": "Dog", "x-default": "Hund"}, "regionBoundary": rectangle},
+                    {
+                        "rId": "b",
+                        "rCtype": [{"identifiers": ["http://cv.iptc.org/newscodes/imageregiontype/animal"]}],
+                        "regionBoundary": {
+                            "rbShape": "polygon",
+                            "rbUnit": "relative",
+                            "rbVertices": [{"rbX": 0.1, "rbY": 0.1}, {"rbX": 0.5, "rbY": 0.1}, {"rbX": 0.3, "rbY": 0.5}],
+                        },
+                    },
+                    {
+                        "rId": "c",
+                        "regionBoundary": {
+                            "rbShape": "circle",
+                            "rbUnit": "relative",
+                            "rbX": 1.5,
+                            "rbY": 0.1,
+                            "rbRx": 0.1,
+                        },
+                    },
+                    {"rId": "a", "name": "no boundary"},
+                ],
+                "imageRegionDepthOrder": ["a", "b"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return metadata_path
+
+
+def test_validate_prints_one_section_per_region_by_default(tmp_path, capsys):
+    metadata_path = _write_report_fixture(tmp_path)
+
+    assert main(["validate", str(metadata_path), "--color", "never"]) == 1
+    output = capsys.readouterr().out
+    sections = output.split("\n\n")
+
+    assert "IPTC Image Region metadata is invalid.\n4 regions: " in sections[0]
+    assert sections[1].startswith("Region 1 of 4: rId 'a', name 'Hund', rectangle (relative) - 1 error,")
+    assert "  Fields (3): rId, name, regionBoundary\n" in sections[1]
+    assert "  Boundary fields (6): rbShape, rbUnit, rbX, rbY, rbW, rbH" in sections[1]
+    assert "DUPLICATE_REGION_ID" in sections[1]
+
+    assert sections[2].startswith("Region 2 of 4: rId 'b', polygon (relative) - OK")
+    assert "  Geometry: 3 vertices" in sections[2]
+    assert "  rCtype: 1 entity" in sections[2]
+
+    assert sections[3].startswith("Region 3 of 4: rId 'c', circle (relative) - 3 errors, 0 warnings, 0 hints")
+    assert "regionBoundary.rbX: rbX must be within 0..1." in sections[3]
+    assert "imageRegion[2]" not in sections[3]
+
+    assert sections[4].startswith("Region 4 of 4: rId 'a', name 'no boundary', no regionBoundary - ")
+    assert "MISSING_REGION_BOUNDARY  regionBoundary: Region Boundary is mandatory." in sections[4]
+
+    assert sections[5].startswith("File and region list:")
+    assert "NOT_IN_STANDARD" in sections[5]
+
+
+def test_validate_report_counts_a_shared_issue_once(tmp_path, capsys):
+    metadata_path = _write_report_fixture(tmp_path)
+
+    main(["validate", str(metadata_path), "--color", "never", "--standard", "2026.1-draft"])
+    output = capsys.readouterr().out
+
+    # duplicate rId (shared by regions 1 and 4), rbX range twice, circle edge, missing boundary
+    assert "4 regions: 5 errors, 0 warnings, 1 hint." in output
+    assert output.count("DUPLICATE_REGION_ID") == 2
+    assert "File and region list:" not in output
+
+
+def test_validate_report_lists_other_fields_and_coordinate_geometry(tmp_path, capsys):
+    metadata_path = tmp_path / "metadata.json"
+    metadata_path.write_text(
+        json.dumps(
+            {
+                "imageRegion": [
+                    {
+                        "rId": "m",
+                        "XMP-dc:Title": "extra",
+                        "regionBoundary": {
+                            "rbShape": "multipolygon",
+                            "rbUnit": "relative",
+                            "rbCoordinates": "[[[[0.1,0.1],[0.2,0.1],[0.2,0.2],[0.1,0.1]]],"
+                            "[[[0.5,0.5],[0.6,0.5],[0.6,0.6],[0.5,0.5]]]]",
+                        },
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    main(["validate", str(metadata_path), "--color", "never", "--standard", "2026.1-draft"])
+    output = capsys.readouterr().out
+
+    assert "  Fields (2): rId, regionBoundary\n  Other fields (1): XMP-dc:Title\n" in output
+    assert "  Geometry: 2 polygons" in output
+
+
+def test_validate_report_marks_issue_severity_with_color(tmp_path, capsys):
+    metadata_path = _write_report_fixture(tmp_path)
+
+    main(["validate", str(metadata_path), "--color", "always"])
+    output = capsys.readouterr().out
+
+    assert "\033[31m3 errors, 0 warnings, 0 hints\033[0m" in output
+    assert "\033[31mERROR  \033[0m RELATIVE_OUT_OF_RANGE" in output
+
+
+def test_validate_brief_keeps_the_compact_summary(tmp_path, capsys):
+    metadata_path = _write_report_fixture(tmp_path)
+
+    assert main(["validate", str(metadata_path), "--brief", "--color", "never"]) == 1
+    output = capsys.readouterr().out
+
+    assert "IPTC Image Region metadata is invalid.\nERROR" in output
+    assert "Region 1 of" not in output
+
+
+def test_validate_brief_cannot_be_combined_with_json(tmp_path):
+    metadata_path = _write_report_fixture(tmp_path)
+
+    try:
+        main(["validate", str(metadata_path), "--brief", "--json"])
+    except SystemExit as exc:
+        assert exc.code == 2
+    else:  # pragma: no cover - argparse must reject the combination.
+        raise AssertionError("--brief and --json were accepted together")
